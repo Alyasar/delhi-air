@@ -1,0 +1,62 @@
+name: Test and deploy
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "reports/**", "notebooks/**", "azure-infra/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # Lets GitHub sign in to Azure without a stored password
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  APP: delhi-air
+  RESOURCE_GROUP: rg-ai-projects
+  REGISTRY: alyasaraiprojects
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt pytest
+      - run: python -m pytest tests
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build and push the image
+        run: |
+          az acr login --name "$REGISTRY"
+          SERVER=$(az acr show --name "$REGISTRY" --query loginServer --output tsv)
+          IMAGE="$SERVER/$APP:${GITHUB_SHA::12}"
+          docker build --tag "$IMAGE" .
+          docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Update the app
+        run: |
+          az config set extension.use_dynamic_install=yes_without_prompt
+          az containerapp update --name "$APP" --resource-group "$RESOURCE_GROUP" --image "$IMAGE" --output none
+
+      - name: Check that the live app is healthy
+        run: |
+          HOST=$(az containerapp show --name "$APP" --resource-group "$RESOURCE_GROUP" --query properties.configuration.ingress.fqdn --output tsv)
+          curl --fail --silent --show-error --retry 10 --retry-delay 10 --retry-all-errors --max-time 60 "https://$HOST/health"
